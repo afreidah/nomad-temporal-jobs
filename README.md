@@ -194,9 +194,9 @@ Once the scale-down to 0 succeeds, a **compensation** is registered with `defer`
 
 ## Shared Infrastructure
 
-The `shared/` package provides common functionality used by all workers:
+The `shared/` package and the clients under `shared/client/` provide common functionality used by all workers:
 
-| File | Purpose |
+| Path | Purpose |
 |------|---------|
 | `runtime.go` | `RunWorker` — the common worker bootstrap (tracing, logging, metrics, Temporal client + interceptor, workflow/activity registration, run-until-interrupt). Each worker `main.go` is ~15 lines. |
 | `telemetry.go` | OpenTelemetry tracer init, span helpers, `peer.service` attributes |
@@ -204,18 +204,22 @@ The `shared/` package provides common functionality used by all workers:
 | `metrics.go` | Prometheus metrics handler for Temporal SDK metrics (Tally bridge) |
 | `temporal.go` | Shared retry-policy and activity-option presets (`StandardRetry`, `NoRetry`, `QuickActivityOptions`, `LongActivityOptions`) |
 | `heartbeat.go` | `WithHeartbeat` — run a function while emitting activity heartbeats |
-| `nomad.go` | OTel-instrumented Nomad client + `Nomad` service (running images, client nodes, running job IDs, find-job-node, idempotent scaling, alloc-count waits) |
-| `postgres.go` | OTel-instrumented PostgreSQL connection factory + `Postgres` maintenance service (list databases, VACUUM ANALYZE) |
-| `s3store.go` | `S3Store` — multipart upload, listing, and retention / quota-eviction over an S3-compatible API |
-| `vault.go` | Self-authenticating Vault client (Workload Identity + KV) |
-| `consul.go` | OTel-instrumented Consul client + `Consul` service (Raft snapshots), token sourced from Vault |
-| `ssh.go` | Certificate-authenticated SSH client with SFTP file operations (`ReadDir`/`RemoveAll`/`DirSize`) — no remote shell |
-| `docker.go` | Remote Docker daemon driven through the Docker API, tunneled over the SSH connection to `/var/run/docker.sock` (one-shot containers + prune) |
-| `containerd.go` | Remote containerd driven through its gRPC API, tunneled over the SSH connection to `/run/containerd/containerd.sock` (store-aware `moby` image-store reclamation) |
-| `rootfs.go` | SFTP sweep of orphaned `/var/lib/docker/rootfs/overlayfs` entries, guarded by the host mount table (`/proc/self/mountinfo`) so live rootfs is never removed |
-| `buildx.go` | Dangling buildx builder-state volume removal through the tunneled Docker volume API |
+| `client/nomad` | OTel-instrumented Nomad client + `Nomad` service (running images, client nodes, running job IDs, find-job-node, idempotent scaling, alloc-count waits, runner dispatch and reaping) |
+| `client/postgres` | OTel-instrumented PostgreSQL connection factory + `Postgres` maintenance service (list databases, VACUUM ANALYZE) |
+| `client/s3store` | `S3Store` — multipart upload, listing, and retention / quota-eviction over an S3-compatible API |
+| `client/vault` | Self-authenticating Vault client (Workload Identity + KV) |
+| `client/consul` | OTel-instrumented Consul client + `Consul` service (Raft snapshots, KV reads), token sourced from Vault |
+| `client/git` | GitHub App and PAT clients: installation tokens, repository Actions secrets, queued self-hosted jobs, runner registration tokens |
+| `client/forgejo` | Forgejo Actions client: queued jobs and runner registration tokens, in the shape the runner scaler uses for GitHub |
+| `client/sonarcloud` | SonarCloud user-token client: mint, revoke and list tokens with a master token from Vault |
+| `client/vagabond` | Vagabond API client: dispatch a registered job, read a run, list a job's runs with their metadata, cancel one; the API token read from Vault |
+| `client/ssh` | Certificate-authenticated SSH client with SFTP file operations (`ReadDir`/`RemoveAll`/`DirSize`) — no remote shell |
+| `client/ssh/docker.go` | Remote Docker daemon driven through the Docker API, tunneled over the SSH connection to `/var/run/docker.sock` (one-shot containers + prune) |
+| `client/ssh/containerd.go` | Remote containerd driven through its gRPC API, tunneled over the SSH connection to `/run/containerd/containerd.sock` (store-aware `moby` image-store reclamation) |
+| `client/ssh/rootfs.go` | SFTP sweep of orphaned `/var/lib/docker/rootfs/overlayfs` entries, guarded by the host mount table (`/proc/self/mountinfo`) so live rootfs is never removed |
+| `client/ssh/buildx.go` | Dangling buildx builder-state volume removal through the tunneled Docker volume API |
 
-Reusable clients (`Nomad`, `Postgres`, `Consul`, `S3Store`, `VaultClient`) are concrete `shared` services; each worker declares its own **narrow consumer interface** over the subset it calls (e.g. `nomadImages`, `pgMaintainer`, `s3Store`), satisfied structurally. Workers depend on small, testable surfaces and the shared client can grow without bloating existing consumers.
+Reusable clients (`Nomad`, `Postgres`, `Consul`, `S3Store`, `VaultClient`, `Vagabond`) are concrete `shared` services; each worker declares its own **narrow consumer interface** over the subset it calls (e.g. `nomadImages`, `pgMaintainer`, `s3Store`), satisfied structurally. Workers depend on small, testable surfaces and the shared client can grow without bloating existing consumers.
 
 All workers use `StartPeerSpan` to produce service graph edges in Tempo/Grafana for every external call (Nomad, Consul, PostgreSQL, S3, Trivy server, Vault, ACME, Cloudflare).
 
