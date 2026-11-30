@@ -10,7 +10,7 @@
 // read from the secret store), the dispatch meta the runner job receives (token
 // minted only when the mode asks, image carried only when a profile sets one),
 // active-runner counting across multiple dispatch jobs, and the reaper tolerating
-// an already-gone job.
+// an already-gone job. The vagabond backend's tests are in vagabond_test.go.
 // -------------------------------------------------------------------------------
 
 package activities
@@ -393,7 +393,7 @@ func TestReapRunner_ToleratesMissingJob(t *testing.T) {
 	a := newActs(fakeKV{}, nil, nm)
 	env := actEnv()
 	env.RegisterActivity(a.ReapRunner)
-	if _, err := env.ExecuteActivity(a.ReapRunner, "ci-runner/dispatch-1-abc"); err != nil {
+	if _, err := env.ExecuteActivity(a.ReapRunner, "ci-runner/dispatch-1-abc", ""); err != nil {
 		t.Fatalf("ReapRunner should tolerate a missing job: %v", err)
 	}
 }
@@ -403,7 +403,7 @@ func TestReapRunner_PropagatesRealError(t *testing.T) {
 	a := newActs(fakeKV{}, nil, nm)
 	env := actEnv()
 	env.RegisterActivity(a.ReapRunner)
-	if _, err := env.ExecuteActivity(a.ReapRunner, "x"); err == nil {
+	if _, err := env.ExecuteActivity(a.ReapRunner, "x", ""); err == nil {
 		t.Fatal("expected ReapRunner to propagate a non-not-found error")
 	}
 }
@@ -432,7 +432,7 @@ func TestWaitRunnerDone(t *testing.T) {
 	env := actEnv()
 	env.RegisterActivity(a.WaitRunnerDone)
 
-	if _, err := env.ExecuteActivity(a.WaitRunnerDone, "ci-runner/dispatch-1-abc"); err != nil {
+	if _, err := env.ExecuteActivity(a.WaitRunnerDone, "ci-runner/dispatch-1-abc", ""); err != nil {
 		t.Fatalf("WaitRunnerDone: %v", err)
 	}
 	if calls < 3 {
@@ -456,7 +456,7 @@ func TestCountActiveRunners(t *testing.T) {
 	env := actEnv()
 	env.RegisterActivity(a.CountActiveRunners)
 
-	val, err := env.ExecuteActivity(a.CountActiveRunners, []string{})
+	val, err := env.ExecuteActivity(a.CountActiveRunners, []RunnerPool{{}})
 	if err != nil {
 		t.Fatalf("CountActiveRunners: %v", err)
 	}
@@ -480,8 +480,9 @@ func TestCountActiveRunners(t *testing.T) {
 
 func TestCountActiveRunners_UnionsAcrossJobs(t *testing.T) {
 	// A vault-mode runner comes from its own parent job; counting must span the
-	// default job and every extra job, or the extra-job bucket reads active = 0
-	// and over-provisions. Passing a duplicate extra job must not double-count.
+	// default job and every profile's job, or the profile bucket reads active = 0
+	// and over-provisions. A pool listed twice, or naming the default job outright,
+	// must not double-count.
 	nm := &fakeNomad{slotsByJob: map[string][]nomad.RunnerSlot{
 		"ci-runner":    {{RepoURL: "https://github.com/octo/a", Labels: "self-hosted"}},
 		"vault-runner": {{RepoURL: "https://github.com/octo/private", Labels: "self-hosted,custom"}},
@@ -490,7 +491,8 @@ func TestCountActiveRunners_UnionsAcrossJobs(t *testing.T) {
 	env := actEnv()
 	env.RegisterActivity(a.CountActiveRunners)
 
-	val, err := env.ExecuteActivity(a.CountActiveRunners, []string{"vault-runner", "vault-runner"})
+	pools := []RunnerPool{{}, {Job: "ci-runner"}, {Job: "vault-runner"}, {Backend: BackendNomad, Job: "vault-runner"}}
+	val, err := env.ExecuteActivity(a.CountActiveRunners, pools)
 	if err != nil {
 		t.Fatalf("CountActiveRunners: %v", err)
 	}
@@ -499,10 +501,10 @@ func TestCountActiveRunners_UnionsAcrossJobs(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if counts["octo/a|self-hosted"] != 1 {
-		t.Errorf("default-job bucket = %d, want 1", counts["octo/a|self-hosted"])
+		t.Errorf("default-job bucket = %d, want 1 (counted once though named twice)", counts["octo/a|self-hosted"])
 	}
 	if counts["octo/private|custom,self-hosted"] != 1 {
-		t.Errorf("extra-job bucket = %d, want 1 (counted once despite duplicate extra job)", counts["octo/private|custom,self-hosted"])
+		t.Errorf("profile-job bucket = %d, want 1 (counted once despite the duplicate pool)", counts["octo/private|custom,self-hosted"])
 	}
 }
 
@@ -511,7 +513,7 @@ func TestCountActiveRunners_Error(t *testing.T) {
 	a := newActs(fakeKV{}, nil, nm)
 	env := actEnv()
 	env.RegisterActivity(a.CountActiveRunners)
-	if _, err := env.ExecuteActivity(a.CountActiveRunners, []string{}); err == nil {
+	if _, err := env.ExecuteActivity(a.CountActiveRunners, []RunnerPool{{}}); err == nil {
 		t.Fatal("expected CountActiveRunners to propagate the Nomad error")
 	}
 }

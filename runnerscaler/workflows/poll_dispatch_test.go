@@ -7,10 +7,11 @@
 // mocked activities: the parent tops up runners to cover the queued-job depth
 // per (repo, labels), dispatches only the shortfall when runners are already in
 // flight, and skips a repo whose listing errors without aborting the tick; a
-// vault-mode repo dispatches its profile job with minting disabled; the child
-// dispatches a runner and reaps it once the runner finishes, the backstop fires
-// or the wait is cancelled, and retries a wait that lost its worker instead of
-// reaping. matchProfile's label->job selection is covered directly.
+// vault-mode repo dispatches its profile job with minting disabled; a profile's
+// backend overrides its repo's; the child dispatches a runner on its backend
+// and reaps it once the runner finishes, the backstop fires or the wait is
+// cancelled, and retries a wait that lost its worker instead of reaping.
+// matchProfile's label->job selection is covered directly.
 // -------------------------------------------------------------------------------
 
 package workflows
@@ -18,6 +19,7 @@ package workflows
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -323,14 +325,82 @@ func TestPollAndDispatch_ForgejoModeMintsWithoutRegistrationSecret(t *testing.T)
 	}
 }
 
+// A profile's backend overrides its repo's: the default bucket runs on the
+// repo's backend and the profile's bucket on its own, and the count spans both
+// pools.
+func TestPollAndDispatch_ProfileBackendOverridesRepo(t *testing.T) {
+	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+
+	env.OnActivity(a.LoadConfig, mock.Anything).Return(map[string]activities.RepoConfig{
+		"octo/a": {
+			Backend:  activities.BackendVagabond,
+			Profiles: []activities.ProfileRule{{Label: "go", Job: "go-ci-runner", Backend: activities.BackendNomad}},
+		},
+	}, nil)
+	env.OnActivity(a.ListQueuedJobs, mock.Anything, forRepo("octo/a")).Return([]git.QueuedJob{
+		{ID: 1, Labels: []string{"self-hosted"}},
+		{ID: 2, Labels: []string{"self-hosted", "go"}},
+	}, nil)
+
+	var pools []activities.RunnerPool
+	env.OnActivity(a.CountActiveRunners, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, p []activities.RunnerPool) (map[string]int, error) {
+			pools = p
+			return map[string]int{}, nil
+		})
+
+	backends := map[string]string{}
+	env.RegisterWorkflow(HandleRunner)
+	env.OnWorkflow(HandleRunner, mock.Anything, mock.Anything).Return(
+		func(_ workflow.Context, spec RunnerSpec) error { backends[spec.Job] = spec.Backend; return nil })
+
+	env.ExecuteWorkflow(PollAndDispatch, PollConfig{})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if backends[""] != activities.BackendVagabond || backends["go-ci-runner"] != activities.BackendNomad {
+		t.Errorf("child backends by job = %v, want the default job on vagabond and go-ci-runner on nomad", backends)
+	}
+	want := []activities.RunnerPool{{Backend: activities.BackendVagabond}, {Backend: activities.BackendNomad, Job: "go-ci-runner"}}
+	if !slices.Equal(pools, want) {
+		t.Errorf("pools = %+v, want %+v", pools, want)
+	}
+}
+
+// The child dispatches, waits on and reaps its runner on the spec's backend.
+func TestHandleRunner_CarriesBackend(t *testing.T) {
+	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+
+	var dispatched, waited, reaped string
+	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, spec activities.DispatchSpec) (string, error) {
+			dispatched = spec.Backend
+			return "d1", nil
+		})
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, backend string) error { waited = backend; return nil })
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, backend string) error { reaped = backend; return nil })
+
+	env.ExecuteWorkflow(HandleRunner, RunnerSpec{Repo: "octo/widget", Labels: []string{"self-hosted"}, Backend: activities.BackendVagabond})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if dispatched != activities.BackendVagabond || waited != activities.BackendVagabond || reaped != activities.BackendVagabond {
+		t.Errorf("backends = dispatch %q, wait %q, reap %q; want vagabond throughout", dispatched, waited, reaped)
+	}
+}
+
 func TestHandleRunner_DispatchThenReap(t *testing.T) {
 	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 
 	var reaped string
 	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return("ci-runner/dispatch-1-abc", nil)
-	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything).Return(nil) // runner finished cleanly
-	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, id string) error { reaped = id; return nil })
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(nil) // runner finished cleanly
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, id, _ string) error { reaped = id; return nil })
 
 	env.ExecuteWorkflow(HandleRunner, RunnerSpec{
 		Repo:   "octo/widget",
@@ -359,13 +429,13 @@ func TestHandleRunner_WaitBackstopStillReaps(t *testing.T) {
 	waits := 0
 	var reaped string
 	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return("ci-runner/dispatch-1-abc", nil)
-	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, _ string) error {
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, _ string) error {
 			waits++
 			return temporal.NewTimeoutError(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, nil)
 		})
-	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, id string) error { reaped = id; return nil })
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, id, _ string) error { reaped = id; return nil })
 
 	env.ExecuteWorkflow(HandleRunner, RunnerSpec{Repo: "octo/widget", Labels: []string{"self-hosted"}})
 
@@ -391,16 +461,16 @@ func TestHandleRunner_WaitSurvivesWorkerLoss(t *testing.T) {
 	// The reap must follow the finish, not the lost heartbeat.
 	waits, reapedAfter := 0, 0
 	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return("ci-runner/dispatch-1-abc", nil)
-	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, _ string) error {
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, _ string) error {
 			waits++
 			if waits == 1 {
 				return temporal.NewHeartbeatTimeoutError()
 			}
 			return nil
 		})
-	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, _ string) error { reapedAfter = waits; return nil })
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, _ string) error { reapedAfter = waits; return nil })
 
 	env.ExecuteWorkflow(HandleRunner, RunnerSpec{Repo: "octo/widget", Labels: []string{"self-hosted"}})
 
@@ -425,10 +495,10 @@ func TestHandleRunner_CancelledWaitReaps(t *testing.T) {
 	waits := 0
 	var reaped string
 	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return("ci-runner/dispatch-1-abc", nil)
-	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, _ string) error { waits++; return temporal.NewCanceledError() })
-	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, id string) error { reaped = id; return nil })
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, _ string) error { waits++; return temporal.NewCanceledError() })
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, id, _ string) error { reaped = id; return nil })
 
 	env.ExecuteWorkflow(HandleRunner, RunnerSpec{Repo: "octo/widget", Labels: []string{"self-hosted"}})
 
@@ -485,8 +555,8 @@ func TestHandleRunner_ReapError(t *testing.T) {
 	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 
 	env.OnActivity(a.DispatchRunner, mock.Anything, mock.Anything).Return("ci-runner/dispatch-1-abc", nil)
-	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything).Return(nil)
-	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything).Return(errors.New("stop failed"))
+	env.OnActivity(a.WaitRunnerDone, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	env.OnActivity(a.ReapRunner, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("stop failed"))
 
 	env.ExecuteWorkflow(HandleRunner, RunnerSpec{Repo: "octo/widget", Labels: []string{"self-hosted"}})
 

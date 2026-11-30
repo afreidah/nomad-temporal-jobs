@@ -53,8 +53,9 @@ const defaultTimeout = 30 * time.Second
 // maxListed is the most dispatches the server answers one listing with.
 const maxListed = 1000
 
-// stateRunning is a dispatch's state until it has a verdict.
-const stateRunning = "running"
+// StateRunning is a dispatch's state until it has a verdict, and the state
+// ListDispatches narrows to for the runs still in flight.
+const StateRunning = "running"
 
 // -------------------------------------------------------------------------
 // ERRORS
@@ -115,7 +116,7 @@ type Dispatch struct {
 
 // Running reports whether the run has no verdict yet.
 func (d Dispatch) Running() bool {
-	return d.State == stateRunning
+	return d.State == StateRunning
 }
 
 // secretReader is where NewVagabond reads the API token from:

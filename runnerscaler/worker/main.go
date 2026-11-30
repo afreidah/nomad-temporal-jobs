@@ -4,14 +4,15 @@
 // Project: Nomad Temporal Jobs / Author: Alex Freidah
 //
 // Starts a Temporal worker on the ci-runner-scaler-task-queue that polls GitHub
-// for queued self-hosted Actions jobs and dispatches ephemeral Nomad runners to
-// cover them, reconciling by depth so there is no external state store. The
-// worker authenticates to Vault with its Nomad Workload Identity and pulls the
-// GitHub App key through that client (the same App the token renewer uses); it
-// also reads runner PATs through Vault for vault-mode repos the App can't reach,
-// so the only secret the Nomad job carries is its identity. Consul (the per-repo
-// config) uses the local agent's default token; Nomad uses its NOMAD_TOKEN. The
-// shared runtime owns tracing, logging, metrics, and the Temporal client.
+// for queued self-hosted Actions jobs and dispatches ephemeral runners to cover
+// them, on Nomad or Vagabond, reconciling by depth so there is no external state
+// store. The worker authenticates to Vault with its Nomad Workload Identity and
+// pulls the GitHub App key through that client (the same App the token renewer
+// uses); it also reads runner PATs through Vault for vault-mode repos the App
+// can't reach, and the Vagabond API token when the job names one, so the only
+// secret the Nomad job carries is its identity. Consul (the per-repo config)
+// uses the local agent's default token; Nomad uses its NOMAD_TOKEN. The shared
+// runtime owns tracing, logging, metrics, and the Temporal client.
 // -------------------------------------------------------------------------------
 
 package main
@@ -30,6 +31,7 @@ import (
 	"munchbox/temporal-workers/shared/client/consul"
 	"munchbox/temporal-workers/shared/client/git"
 	"munchbox/temporal-workers/shared/client/nomad"
+	"munchbox/temporal-workers/shared/client/vagabond"
 	"munchbox/temporal-workers/shared/client/vault"
 
 	"go.temporal.io/sdk/worker"
@@ -66,14 +68,26 @@ func main() {
 			// Vault doubles as the vault-mode PAT source: repos the App can't reach
 			// carry a runner token in the secret store, read per poll via ReadKV.
 			// The default NewPATLister (git.NewGitHubPAT) is left in place.
-			acts := activities.New(activities.Config{
-				GitHub:      gh,
-				KV:          kv,
-				Nomad:       nm,
-				Vault:       vc,
-				ConfigKey:   os.Getenv("RUNNERS_CONFIG_KEY"),
-				RunnerJobID: os.Getenv("RUNNER_JOB_ID"),
-			})
+			cfg := activities.Config{
+				GitHub:        gh,
+				KV:            kv,
+				Nomad:         nm,
+				Vault:         vc,
+				ConfigKey:     os.Getenv("RUNNERS_CONFIG_KEY"),
+				RunnerJobID:   os.Getenv("RUNNER_JOB_ID"),
+				VagabondJobID: os.Getenv("VAGABOND_RUNNER_JOB_ID"),
+			}
+
+			// The vagabond backend only once the job names its API token in Vault
+			if os.Getenv("VAGABOND_TOKEN_VAULT_PATH") != "" {
+				vg, err := vagabond.NewVagabond(ctx, vc)
+				if err != nil {
+					return nil, err
+				}
+				cfg.Vagabond = vg
+			}
+
+			acts := activities.New(cfg)
 			w.RegisterWorkflow(workflows.PollAndDispatch)
 			w.RegisterWorkflow(workflows.HandleRunner)
 			w.RegisterActivity(acts)
