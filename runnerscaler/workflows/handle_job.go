@@ -3,9 +3,9 @@
 //
 // Project: Nomad Temporal Jobs / Author: Alex Freidah
 //
-// HandleRunner dispatches one ephemeral ci-runner for a (repo, labels) bucket,
-// waits for that runner's alloc to go terminal, then reaps it -- so the child
-// completes (and the dead dispatched job is purged) promptly after the CI job
+// HandleRunner dispatches one ephemeral runner for a (repo, labels) bucket on its
+// backend, waits for that runner to finish, then reaps it -- so the child
+// completes (and the dead dispatched runner is purged) promptly after the CI job
 // finishes rather than lingering for the full backstop. reapAfter bounds the
 // wait: a runner that wedges or never claims a job times the wait out and is
 // reaped anyway. A wait that loses its worker (a redeploy or reschedule of this
@@ -49,24 +49,25 @@ func waitRetry() *temporal.RetryPolicy {
 }
 
 // RunnerSpec is the child input: the repo the runner serves, the labels to
-// register it with, the parameterized job to dispatch (empty => the default
-// runner job), the profile image (empty => the Nomad job default), whether to
-// mint a registration token (app-mode) or let the job self-register (vault-mode),
-// and an optional reap override (0 => defaultReapAfter).
+// register it with, the backend and job to dispatch (empty => the backend's
+// default job), the profile image (empty => the job's default), whether to
+// mint a registration token (app-mode) or let the job self-register
+// (vault-mode), and an optional reap override (0 => defaultReapAfter). Mode,
+// ForgejoURL and VaultPath travel with the spec so the dispatch mints against
+// the same forge the poll read, rather than resolving config a second time and
+// risking a different answer.
 type RunnerSpec struct {
 	Repo        string        `json:"repo"`
 	Labels      []string      `json:"labels"`
+	Backend     string        `json:"backend,omitempty"`
 	Job         string        `json:"job,omitempty"`
 	Image       string        `json:"image,omitempty"`
 	MintToken   bool          `json:"mint_token"`
 	VaultSecret string        `json:"vault_secret,omitempty"`
 	ReapAfter   time.Duration `json:"reap_after,omitempty"`
-	// Mode, ForgejoURL and VaultPath travel with the spec so the dispatch mints
-	// against the same forge the poll read, rather than resolving config a
-	// second time and risking a different answer.
-	Mode       string `json:"mode,omitempty"`
-	ForgejoURL string `json:"forgejo_url,omitempty"`
-	VaultPath  string `json:"vault_path,omitempty"`
+	Mode        string        `json:"mode,omitempty"`
+	ForgejoURL  string        `json:"forgejo_url,omitempty"`
+	VaultPath   string        `json:"vault_path,omitempty"`
 }
 
 // HandleRunner dispatches one ephemeral runner for spec's (repo, labels) and
@@ -86,6 +87,7 @@ func HandleRunner(ctx workflow.Context, spec RunnerSpec) error {
 	err := workflow.ExecuteActivity(dispatchCtx, a.DispatchRunner, activities.DispatchSpec{
 		Repo:        spec.Repo,
 		Labels:      spec.Labels,
+		Backend:     spec.Backend,
 		Job:         spec.Job,
 		Image:       spec.Image,
 		MintToken:   spec.MintToken,
@@ -102,7 +104,7 @@ func HandleRunner(ctx workflow.Context, spec RunnerSpec) error {
 	if reapAfter <= 0 {
 		reapAfter = defaultReapAfter
 	}
-	// Wait until the runner's alloc goes terminal so we reap promptly, with
+	// Wait until the runner finishes so we reap promptly, with
 	// reapAfter as the backstop ceiling. It is the ScheduleToCloseTimeout, which
 	// spans every attempt, so a retry never extends it: a wedged runner times the
 	// wait out and we reap anyway. A heartbeat timeout is the worker going away,
@@ -114,16 +116,16 @@ func HandleRunner(ctx workflow.Context, spec RunnerSpec) error {
 		HeartbeatTimeout:       time.Minute,
 		RetryPolicy:            waitRetry(),
 	})
-	if err := workflow.ExecuteActivity(waitCtx, a.WaitRunnerDone, dispatchedID).Get(waitCtx, nil); err != nil {
+	if err := workflow.ExecuteActivity(waitCtx, a.WaitRunnerDone, dispatchedID, spec.Backend).Get(waitCtx, nil); err != nil {
 		logger.Info("Runner wait ended early (backstop deadline or cancellation); reaping now", "job", dispatchedID, "error", err)
 	}
 
 	// Reap on a disconnected context so a closing/cancelled workflow can still
-	// stop the Nomad job. The reaper treats an already-gone job as success.
+	// stop the runner. The reaper treats an already-gone runner as success.
 	reapCtx, cancel := workflow.NewDisconnectedContext(ctx)
 	defer cancel()
 	reapCtx = workflow.WithActivityOptions(reapCtx, shared.QuickActivityOptions())
-	if err := workflow.ExecuteActivity(reapCtx, a.ReapRunner, dispatchedID).Get(reapCtx, nil); err != nil {
+	if err := workflow.ExecuteActivity(reapCtx, a.ReapRunner, dispatchedID, spec.Backend).Get(reapCtx, nil); err != nil {
 		return fmt.Errorf("reap runner %s: %w", dispatchedID, err)
 	}
 	return nil

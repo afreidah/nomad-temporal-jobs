@@ -152,12 +152,14 @@ Scales self-hosted CI runners on demand (zero idle) instead of running them alwa
 
 Each repo picks a **mode**. `app` repos are polled through the shared GitHub App, and the child mints a runner registration token inside the dispatch activity (so it never enters workflow history). `vault` repos are polled with a PAT read from the secret store and dispatch a self-registering runner job that mints nothing — the poll token (`vaultPath`, needs only Actions:read) is split from the registration token (`registerVaultPath`, needs repo admin), so a write-only collaborator can poll a repo it doesn't own while a higher-privilege PAT registers. `forgejo` repos are polled against a Forgejo instance with an API token from the secret store (`vaultPath`) and behave like `app` repos from there on: Forgejo mints a registration token per repository on demand, so the dispatch mints one too and the runner receives a credential spent once. Every runner is ephemeral (one job, then it self-deregisters); a backstop deadline reaps one that never picked its job up. The child's wait on its runner survives a restart of the scaler: a redeploy or reschedule surfaces as a heartbeat timeout, which retries the wait on the next worker instead of reaping a runner that is mid-job, and the backstop spans every attempt so a retry never extends it.
 
-Ordered **profiles** map a distinguishing `runs-on` label to the parameterized Nomad job (and optional image) dispatched for it — first matching label wins — so a repo routes e.g. `vm`/`go` jobs to different runner pools, and a bare `[self-hosted]` job falls back to the default `ci-runner`. Each profile, or the repo as a whole, can set `maxConcurrent` to cap that pool's concurrent runners; overflow stays queued on GitHub until a slot frees.
+Ordered **profiles** map a distinguishing `runs-on` label to the runner job (and optional image) dispatched for it — first matching label wins — so a repo routes e.g. `vm`/`go` jobs to different runner pools, and a bare `[self-hosted]` job falls back to the default job. Each profile, or the repo as a whole, can set `maxConcurrent` to cap that pool's concurrent runners; overflow stays queued on GitHub until a slot frees.
+
+Each repo, and any profile within it, also picks a **backend** for its runners. `nomad`, the default, dispatches a Nomad parameterized job (default `ci-runner`). `vagabond` dispatches a Vagabond job (default `github-runner`) through `shared/client/vagabond`, and reads its dispatches back to count, wait on and cancel them. Both backends receive the same dispatch metadata: `repo_url`, `labels`, `runner_token` or `runner_secret`, and `runner_image` when a profile sets one. A Vagabond job declares the keys it accepts, so a `vault`-mode repo, whose runners receive `runner_secret`, runs on Vagabond only once its job declares that key. A repo set to a backend the worker has no client for fails its own dispatches; every other repo is unaffected.
 
 **Task queue:** `ci-runner-scaler-task-queue`
 **Workflows:** `PollAndDispatch`, `HandleRunner`
 **Image:** `ci-runner-scaler`
-**Dependencies:** Vault (Workload Identity — the App key for `app` repos, per-repo PATs for `vault` repos), Consul KV (`runners/config`), GitHub API, Nomad (job dispatch)
+**Dependencies:** Vault (Workload Identity — the App key for `app` repos, per-repo PATs for `vault` repos, the Vagabond API token), Consul KV (`runners/config`), GitHub API, Nomad (job dispatch), Vagabond (job dispatch, optional)
 
 ### Media Import
 
@@ -362,7 +364,7 @@ The cert worker carries no static service tokens: it reads its Vault token from 
 
 ### Runner Scaler Worker
 
-Authenticates to Vault with its Workload Identity and pulls credentials through it — the GitHub App key for `app`-mode repos, and the per-repo PATs for `vault`-mode repos; Consul uses the local agent token and Nomad uses `NOMAD_TOKEN`.
+Authenticates to Vault with its Workload Identity and pulls credentials through it — the GitHub App key for `app`-mode repos, the per-repo PATs for `vault`-mode repos, and the Vagabond API token; Consul uses the local agent token and Nomad uses `NOMAD_TOKEN`. The `vagabond` backend exists only when `VAGABOND_TOKEN_VAULT_PATH` is set.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -370,12 +372,23 @@ Authenticates to Vault with its Workload Identity and pulls credentials through 
 | `RUNNERS_CONFIG_KEY` | `runners/config` | Consul KV key with the per-repo provisioning config (JSON; see below) |
 | `RUNNER_JOB_ID` | `ci-runner` | Default parameterized Nomad job dispatched when no profile matches |
 | `NOMAD_TOKEN` | -- | Nomad API token (dispatch/stop the runner job) |
+| `VAGABOND_TOKEN_VAULT_PATH` | -- | Vault KV path holding the Vagabond API token; unset leaves the `vagabond` backend out |
+| `VAGABOND_TOKEN_VAULT_FIELD` | `token` | Field of that secret holding the token |
+| `VAGABOND_ADDR` | `https://vagabond.service.consul:4747` | Vagabond server API |
+| `VAGABOND_TLS_CA` | system roots | PEM file the server's certificate chains to |
+| `VAGABOND_NAMESPACE` | `default` | Vagabond namespace the runner jobs are registered in |
+| `VAGABOND_RUNNER_JOB_ID` | `github-runner` | Default Vagabond job dispatched when no profile matches |
 
 The config at `RUNNERS_CONFIG_KEY` is a JSON object keyed by `owner/repo`:
 
 ```json
 {
   "owner/app-repo": { "mode": "app", "maxConcurrent": 6 },
+  "owner/vagabond-repo": {
+    "mode": "app",
+    "backend": "vagabond",
+    "profiles": [{ "label": "vm", "job": "vm-runner", "backend": "nomad" }]
+  },
   "alex/forgejo-repo": {
     "mode": "forgejo",
     "forgejoUrl": "http://forgejo.service.consul:30028",
@@ -394,7 +407,7 @@ The config at `RUNNERS_CONFIG_KEY` is a JSON object keyed by `owner/repo`:
 }
 ```
 
-`mode` defaults to `app`. `registerVaultPath` applies only to `vault` mode (it falls back to `vaultPath` when unset); `vaultPath` is also the API token `forgejo` mode polls and mints with, and `forgejoUrl` names the instance a `forgejo` repo is polled against. `profiles` is optional and evaluated top-down; `maxConcurrent` (per-profile or repo-wide) is `0`/absent for unlimited.
+`mode` defaults to `app`. `registerVaultPath` applies only to `vault` mode (it falls back to `vaultPath` when unset); `vaultPath` is also the API token `forgejo` mode polls and mints with, and `forgejoUrl` names the instance a `forgejo` repo is polled against. `profiles` is optional and evaluated top-down; `maxConcurrent` (per-profile or repo-wide) is `0`/absent for unlimited. `backend` is `nomad` or `vagabond`, defaulting to `nomad`; a profile without one takes its repo's, so `owner/vagabond-repo` above runs its `vm` jobs on Nomad and everything else on Vagabond.
 
 ### Media Import Worker
 
@@ -417,7 +430,7 @@ All workers initialize OpenTelemetry with OTLP gRPC export. The Temporal SDK tra
 - `trivy-scan-worker` -> nomad, trivy-server, postgres (via otelsql)
 - `cleanup-worker` -> nomad, postgres-primary
 - `cert-acquirer-worker` -> vault, acme, cloudflare
-- `ci-runner-scaler` -> vault, consul, github, nomad
+- `ci-runner-scaler` -> vault, consul, github, forgejo, nomad, vagabond
 - `media-import-worker` -> deluge, sonarr, radarr, jellyfin, vault
 
 ### Metrics

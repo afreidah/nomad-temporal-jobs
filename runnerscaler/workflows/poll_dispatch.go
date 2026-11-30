@@ -21,6 +21,7 @@
 package workflows
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -37,15 +38,17 @@ import (
 // a is a nil-typed activity stub for compile-time method references.
 var a *activities.Activities
 
-// PollConfig is the workflow input.
+// PollConfig is the workflow input. Concurrency bounds how many repos are
+// scanned in parallel so a large fleet doesn't burst the GitHub API (default
+// 4), and ReapAfter overrides the child runner backstop lifetime (0 => child
+// default).
 type PollConfig struct {
-	// Concurrency bounds how many repos are scanned in parallel so a large fleet
-	// doesn't burst the GitHub API. Default 4.
-	Concurrency int `json:"concurrency"`
-	// ReapAfter overrides the child runner backstop lifetime (0 => child default).
-	ReapAfter time.Duration `json:"reap_after,omitempty"`
+	Concurrency int           `json:"concurrency"`
+	ReapAfter   time.Duration `json:"reap_after,omitempty"`
 }
 
+// applyDefaults fills the settings a schedule's input leaves zero, so an empty
+// PollConfig scans with the default concurrency.
 func (c *PollConfig) applyDefaults() {
 	if c.Concurrency <= 0 {
 		c.Concurrency = 4
@@ -92,11 +95,11 @@ func PollAndDispatch(ctx workflow.Context, config PollConfig) (*PollResult, erro
 	queued := scanRepos(ctx, repos, repoCfgs, config.Concurrency)
 
 	// Count the runners already in flight per (repo, labels) bucket so we top up
-	// only the shortfall, across every dispatched job any profile names (the
-	// default job plus each profile's job). A failure here is fatal to the tick:
-	// dispatching without the active count would double-provision every queued job.
+	// only the shortfall, across every pool a repo or profile dispatches to. A
+	// failure here is fatal to the tick: dispatching without the active count
+	// would double-provision every queued job.
 	var activeCounts map[string]int
-	if err := workflow.ExecuteActivity(quickCtx, a.CountActiveRunners, profileJobs(repos, repoCfgs)).Get(quickCtx, &activeCounts); err != nil {
+	if err := workflow.ExecuteActivity(quickCtx, a.CountActiveRunners, runnerPools(repos, repoCfgs)).Get(quickCtx, &activeCounts); err != nil {
 		return nil, fmt.Errorf("count active runners: %w", err)
 	}
 
@@ -203,23 +206,22 @@ func dispatchShortfall(ctx workflow.Context, order []string, buckets map[string]
 	}
 }
 
-// profileJobs collects the distinct non-empty parameterized job IDs named by any
-// repo profile, in deterministic order (sorted repos, then profile order), so
-// CountActiveRunners can tally active runners across every dispatch job -- not
-// just the default one -- without a bucket served by a non-default job reading
-// active = 0 and over-provisioning.
-func profileJobs(repos []string, repoCfgs map[string]activities.RepoConfig) []string {
-	var jobs []string
-	seen := map[string]bool{}
+// runnerPools lists the pool every repo and profile dispatches to, in
+// deterministic order (sorted repos, then profile order), so CountActiveRunners
+// tallies active runners across all of them without a bucket served by another
+// job reading active = 0 and over-provisioning. A repo's own pool is its
+// backend's default job, which serves labels no profile matches; the activity
+// resolves defaults and counts each pool once.
+func runnerPools(repos []string, repoCfgs map[string]activities.RepoConfig) []activities.RunnerPool {
+	var pools []activities.RunnerPool
 	for _, repo := range repos {
-		for _, rule := range repoCfgs[repo].Profiles {
-			if rule.Job != "" && !seen[rule.Job] {
-				seen[rule.Job] = true
-				jobs = append(jobs, rule.Job)
-			}
+		rc := repoCfgs[repo]
+		pools = append(pools, activities.RunnerPool{Backend: rc.Backend})
+		for _, rule := range rc.Profiles {
+			pools = append(pools, activities.RunnerPool{Backend: cmp.Or(rule.Backend, rc.Backend), Job: rule.Job})
 		}
 	}
-	return jobs
+	return pools
 }
 
 // startRunnerChild starts one HandleRunner child for a (repo, labels) bucket.
@@ -254,6 +256,7 @@ func startRunnerChild(ctx workflow.Context, repo string, labels []string, rc act
 	spec := RunnerSpec{
 		Repo:        repo,
 		Labels:      labels,
+		Backend:     cmp.Or(rule.Backend, rc.Backend),
 		Job:         rule.Job,
 		Image:       rule.Image,
 		MintToken:   !isVaultMode(rc.Mode),

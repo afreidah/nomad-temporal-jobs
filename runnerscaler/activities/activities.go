@@ -12,16 +12,18 @@
 // "forgejo" polls a Forgejo instance with a stored API token and mints per
 // dispatch the way app-mode does, against a forge the App does not reach.
 // Whichever mode, the poller lists queued jobs, reconciles them against the active
-// runners across every dispatched job, and dispatches the shortfall. A minted
-// token is built inside DispatchRunner so it never returns to the workflow (and
-// never lands in Temporal history); only the dispatched job ID comes back. All
-// external I/O is reached through narrow consumer interfaces so the activities
-// test with fakes.
+// runners across every dispatched job, and dispatches the shortfall. A repo, or a
+// profile within it, also picks the backend its runners run on: a Nomad
+// parameterized job by default, or a Vagabond job. A minted token is built inside
+// DispatchRunner so it never returns to the workflow (and never lands in Temporal
+// history); only the dispatched runner's ID comes back. All external I/O is
+// reached through narrow consumer interfaces so the activities test with fakes.
 // -------------------------------------------------------------------------------
 
 package activities
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -37,25 +39,32 @@ import (
 	"munchbox/temporal-workers/shared/client/forgejo"
 	"munchbox/temporal-workers/shared/client/git"
 	"munchbox/temporal-workers/shared/client/nomad"
+	"munchbox/temporal-workers/shared/client/vagabond"
 )
 
 // attrGitHubRepo is the span attribute key for the owner/repo a call targets.
 const attrGitHubRepo = "github.repo"
 
-// Provisioning modes. An empty mode is treated as ModeApp.
+// Provisioning modes, an empty mode treated as ModeApp. ModeApp polls the
+// GitHub App installation and mints a registration token per dispatch (the App
+// must grant Administration + Actions on the repo). ModeVault polls with a PAT
+// from the secret store and mints nothing: the dispatched job self-registers
+// from its own stored credential. ModeForgejo polls a Forgejo instance with an
+// API token from the secret store and mints per dispatch, the same shape as
+// ModeApp against a different forge: Forgejo mints on demand per repository, so
+// the credential a runner receives is spent once and nothing long-lived
+// reaches it.
 const (
-	// ModeApp polls the GitHub App installation and mints a registration token
-	// per dispatch (App must grant Administration + Actions on the repo).
-	ModeApp = "app"
-	// ModeVault polls with a PAT from the secret store and mints nothing -- the
-	// dispatched job self-registers from its own stored credential.
-	ModeVault = "vault"
-	// ModeForgejo polls a Forgejo instance with an API token from the secret
-	// store and mints a registration token per dispatch. Forgejo mints on demand
-	// per repository, so the credential a runner receives is spent once and
-	// nothing long-lived reaches it: the same shape as ModeApp against a
-	// different forge.
+	ModeApp     = "app"
+	ModeVault   = "vault"
 	ModeForgejo = "forgejo"
+)
+
+// Runner backends, an empty backend treated as BackendNomad: a runner runs as a
+// dispatched Nomad parameterized job, or as a dispatch of a Vagabond job.
+const (
+	BackendNomad    = "nomad"
+	BackendVagabond = "vagabond"
 )
 
 // -------------------------------------------------------------------------
@@ -98,10 +107,10 @@ type secretReader interface {
 	ReadKV(ctx context.Context, path string) (map[string]any, error)
 }
 
-// jobDispatcher is the Nomad surface the scaler uses: dispatch a parameterized
-// runner job, stop (reap) a dispatched one, and list the active dispatched
-// runners so the poller can reconcile by depth. *nomad.Nomad satisfies it
-// structurally.
+// jobDispatcher is what the scaler uses of a runner backend: dispatch a runner
+// job, stop (reap) a dispatched runner, list the active runners so the poller
+// can reconcile by depth, and report whether one has finished. *nomad.Nomad
+// satisfies it structurally, and vagabondRunners adapts the Vagabond client.
 type jobDispatcher interface {
 	DispatchJob(ctx context.Context, jobID string, meta map[string]string) (dispatchedID string, err error)
 	StopJob(ctx context.Context, jobID string) error
@@ -118,76 +127,96 @@ var waitPollInterval = 5 * time.Second
 // -------------------------------------------------------------------------
 
 // RepoConfig is one repo's provisioning strategy, read from the config JSON.
+//
+// Mode is one of the mode constants. VaultPath is the secret-store KV path
+// (field "token") the scaler *polls* with in vault-mode: only Actions:read is
+// needed, so a write-collaborator PAT suffices. forgejo-mode reads its instance
+// API token from the same field and mints with it too, since Forgejo issues
+// registration tokens against that credential. ForgejoURL is a forgejo-mode
+// repo's instance root, e.g. "http://forgejo.service.consul:30028".
+// RegisterVaultPath is the KV path (field "token") a vault-mode job *registers*
+// with: registration needs admin on the repo, which the poll token may lack,
+// and empty reuses VaultPath.
+//
+// Backend is where the repo's runners run, one of the backend constants.
+// Profiles map a distinguishing runs-on label to the runner job (and optional
+// image) dispatched for jobs carrying it, evaluated in order with the first
+// whose Label a queued job carries winning; a job matching none gets the
+// backend's default job with that job's own image. MaxConcurrent caps the
+// runners of buckets no profile matches and of profiles that set no cap, with
+// 0 unlimited.
 type RepoConfig struct {
-	// Mode is "app" (default) or "vault"; see the mode constants.
-	Mode string `json:"mode,omitempty"`
-	// VaultPath is the secret-store KV path (field "token") the scaler *polls*
-	// with in vault-mode -- only Actions:read is needed, so a write-collaborator
-	// PAT suffices. forgejo-mode reads its instance API token from the same
-	// field, and mints with it too: Forgejo issues registration tokens against
-	// the same credential, so there is no second one to separate out.
-	VaultPath string `json:"vaultPath,omitempty"`
-	// ForgejoURL is the instance root for a forgejo-mode repo, e.g.
-	// "http://forgejo.service.consul:30028". Ignored in the other modes.
-	ForgejoURL string `json:"forgejoUrl,omitempty"`
-	// RegisterVaultPath is the KV path (field "token") the dispatched job
-	// *registers* with. Registration needs admin on the repo, which the poll
-	// token may lack, so it can be a separate, higher-privilege PAT. Empty means
-	// reuse VaultPath (one token does both).
-	RegisterVaultPath string `json:"registerVaultPath,omitempty"`
-	// Profiles maps a distinguishing runs-on label to the parameterized Nomad
-	// job (and optional image) dispatched for jobs carrying it. Rules are
-	// evaluated in order; the first whose Label is among a queued job's labels
-	// wins. Empty means the default job (RunnerJobID) with the job's own image.
-	Profiles []ProfileRule `json:"profiles,omitempty"`
-	// Repo-wide runner cap; used for buckets no profile matches and as the default
-	// for profiles that set none. 0 = unlimited.
-	MaxConcurrent int `json:"maxConcurrent,omitempty"`
+	Mode              string        `json:"mode,omitempty"`
+	VaultPath         string        `json:"vaultPath,omitempty"`
+	ForgejoURL        string        `json:"forgejoUrl,omitempty"`
+	RegisterVaultPath string        `json:"registerVaultPath,omitempty"`
+	Backend           string        `json:"backend,omitempty"`
+	Profiles          []ProfileRule `json:"profiles,omitempty"`
+	MaxConcurrent     int           `json:"maxConcurrent,omitempty"`
 }
 
-// ProfileRule maps a runs-on label to the runner job dispatched for it.
+// ProfileRule maps a runs-on label to the runner job dispatched for it, on
+// its own backend or else the repo's, with an image the job runs and a cap on
+// the pool's concurrent runners (0 unlimited).
 type ProfileRule struct {
-	Label string `json:"label"`
-	Job   string `json:"job,omitempty"`
-	Image string `json:"image,omitempty"`
-	// Cap on concurrent runners for this pool; 0 = unlimited.
-	MaxConcurrent int `json:"maxConcurrent,omitempty"`
+	Label         string `json:"label"`
+	Job           string `json:"job,omitempty"`
+	Image         string `json:"image,omitempty"`
+	Backend       string `json:"backend,omitempty"`
+	MaxConcurrent int    `json:"maxConcurrent,omitempty"`
 }
 
 // Config holds the scaler activities' dependencies and Consul locations.
+//
+// Vagabond is nil when the worker has no Vagabond client, and a repo choosing
+// that backend then fails its dispatch. NewPATLister and NewForgejo build the
+// token-backed forge clients, injected so the git and forgejo packages stay
+// out of the activities' test surface; forgejo-mode repos name their own
+// instance, so one scaler can poll more than one forge. ConfigKey holds the
+// JSON repo->RepoConfig map, and RunnerJobID and VagabondJobID are the jobs
+// each backend dispatches when a repo's profile names none.
 type Config struct {
-	GitHub githubApp     // app-mode poll + mint (the App client)
-	KV     kvGetter      // per-repo config
-	Nomad  jobDispatcher // dispatch + reap + active-runner listing
-	Vault  secretReader  // vault-mode PAT reads
+	GitHub   githubApp     // app-mode poll + mint (the App client)
+	KV       kvGetter      // per-repo config
+	Nomad    jobDispatcher // the nomad backend
+	Vagabond vagabondAPI   // the vagabond backend
+	Vault    secretReader  // vault-mode PAT reads
 
-	// NewPATLister builds a token-authenticated job lister for vault-mode repos.
-	// Injected so the git package stays out of the activity's test surface.
 	NewPATLister func(token string) (githubLister, error)
+	NewForgejo   func(baseURL, token string) (githubApp, error)
 
-	// NewForgejo builds a client for a Forgejo instance. Injected for the same
-	// reason as NewPATLister, and because forgejo-mode repos name their own
-	// instance: one scaler can poll more than one forge.
-	NewForgejo func(baseURL, token string) (githubApp, error)
-
-	// ConfigKey holds the JSON repo->RepoConfig map; RunnerJobID is the
-	// parameterized Nomad job dispatched when a repo/profile names none.
-	ConfigKey   string
-	RunnerJobID string
+	ConfigKey     string
+	RunnerJobID   string
+	VagabondJobID string
 }
 
-// Activities implements the runner-scaler Temporal activities.
+// runnerBackend is one place runners run: its name, for spans and logs, the
+// calls that manage its runners, and the job it dispatches when a repo's
+// profile names none.
+type runnerBackend struct {
+	name       string
+	runners    jobDispatcher
+	defaultJob string
+}
+
+// Activities implements the runner-scaler Temporal activities, holding the
+// backends this worker can run runners on by name.
 type Activities struct {
-	cfg Config
+	cfg      Config
+	backends map[string]runnerBackend
 }
 
-// New constructs the activity set, applying defaults for empty locations.
+// New constructs the activity set, applying defaults for empty locations. The
+// vagabond backend exists only when cfg carries a Vagabond client.
 func New(cfg Config) *Activities {
 	if cfg.ConfigKey == "" {
 		cfg.ConfigKey = "runners/config"
 	}
 	if cfg.RunnerJobID == "" {
 		cfg.RunnerJobID = "ci-runner"
+	}
+	if cfg.VagabondJobID == "" {
+		cfg.VagabondJobID = "github-runner"
 	}
 	if cfg.NewPATLister == nil {
 		cfg.NewPATLister = func(token string) (githubLister, error) {
@@ -199,45 +228,66 @@ func New(cfg Config) *Activities {
 			return forgejo.New(baseURL, token)
 		}
 	}
-	return &Activities{cfg: cfg}
+
+	backends := map[string]runnerBackend{
+		BackendNomad: {name: BackendNomad, runners: cfg.Nomad, defaultJob: cfg.RunnerJobID},
+	}
+	if cfg.Vagabond != nil {
+		backends[BackendVagabond] = runnerBackend{
+			name:       BackendVagabond,
+			runners:    vagabondRunners{cfg.Vagabond},
+			defaultJob: cfg.VagabondJobID,
+		}
+	}
+
+	return &Activities{cfg: cfg, backends: backends}
 }
 
 // PollRepo is the ListQueuedJobs input: the repo to poll and the strategy fields
-// that decide which forge client discovers its queued jobs.
+// that decide which forge client discovers its queued jobs. ForgejoURL is
+// carried per repo rather than per scaler so one poller can serve more than
+// one instance.
 type PollRepo struct {
-	Repo      string `json:"repo"` // "owner/repo"
-	Mode      string `json:"mode,omitempty"`
-	VaultPath string `json:"vault_path,omitempty"`
-	// ForgejoURL is the instance root a forgejo-mode repo is polled against.
-	// Carried per repo rather than per scaler so one poller can serve more than
-	// one instance.
+	Repo       string `json:"repo"` // "owner/repo"
+	Mode       string `json:"mode,omitempty"`
+	VaultPath  string `json:"vault_path,omitempty"`
 	ForgejoURL string `json:"forgejo_url,omitempty"`
 }
 
 // DispatchSpec is the input to DispatchRunner: which repo to register the runner
-// against, the labels to register it with, the parameterized job to dispatch
-// (empty => RunnerJobID), the image its profile selected (empty => the job's
-// default), and whether to mint a registration token. No job_id: an ephemeral
-// runner is not bound to a specific queued job -- it takes whichever matching
-// job is queued -- so the poller dispatches by (repo, labels) depth, not per job.
+// against, the labels to register it with, the backend and job to dispatch
+// (empty => the backend's default job), the image its profile selected (empty
+// => the job's default), and whether to mint a registration token. No job_id:
+// an ephemeral runner is not bound to a specific queued job -- it takes
+// whichever matching job is queued -- so the poller dispatches by (repo,
+// labels) depth, not per job.
+//
+// MintToken (app-mode and forgejo-mode) mints a registration token and passes
+// it as runner_token. VaultSecret (vault-mode) is the secret-store path the
+// dispatched job reads its own PAT from, passed as runner_secret so a
+// self-registering job needs no minted token; the two are mutually exclusive.
+// Mode, ForgejoURL and VaultPath let the dispatch rebuild the same forge client
+// the poll used, carried rather than resolved from config again so a config
+// edit between the poll and the dispatch cannot mint against a different
+// instance than the one whose queue was read.
 type DispatchSpec struct {
-	Repo   string   `json:"repo"` // "owner/repo"
-	Labels []string `json:"labels"`
-	Job    string   `json:"job,omitempty"`
-	Image  string   `json:"image,omitempty"`
-	// MintToken (app-mode and forgejo-mode) mints a registration token and
-	// passes it as runner_token. VaultSecret (vault-mode) is the secret-store
-	// path the dispatched job reads its own PAT from, passed as runner_secret so
-	// a self-registering job needs no minted token. They are mutually exclusive.
-	MintToken   bool   `json:"mint_token"`
-	VaultSecret string `json:"vault_secret,omitempty"`
-	// Mode, ForgejoURL and VaultPath let the dispatch rebuild the same forge
-	// client the poll used. They are carried rather than resolved from config
-	// again so a config edit between the poll and the dispatch cannot mint
-	// against a different instance than the one whose queue was read.
-	Mode       string `json:"mode,omitempty"`
-	ForgejoURL string `json:"forgejo_url,omitempty"`
-	VaultPath  string `json:"vault_path,omitempty"`
+	Repo        string   `json:"repo"` // "owner/repo"
+	Labels      []string `json:"labels"`
+	Backend     string   `json:"backend,omitempty"`
+	Job         string   `json:"job,omitempty"`
+	Image       string   `json:"image,omitempty"`
+	MintToken   bool     `json:"mint_token"`
+	VaultSecret string   `json:"vault_secret,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	ForgejoURL  string   `json:"forgejo_url,omitempty"`
+	VaultPath   string   `json:"vault_path,omitempty"`
+}
+
+// RunnerPool is one job a configured repo or profile dispatches runners to, on
+// its backend; an empty Job is the backend's default job.
+type RunnerPool struct {
+	Backend string `json:"backend,omitempty"`
+	Job     string `json:"job,omitempty"`
 }
 
 // -------------------------------------------------------------------------
@@ -368,15 +418,30 @@ func (a *Activities) storedToken(ctx context.Context, r PollRepo, mode string) (
 	return token, nil
 }
 
-// DispatchRunner dispatches one ephemeral runner for spec's (repo, labels) and
-// returns the dispatched Nomad job ID. It always carries repo_url + labels meta
-// so CountActiveRunners can bucket the runner it creates. In app-mode
-// (spec.MintToken) it also mints a fresh registration token and passes it as
-// runner_token; in vault-mode it mints nothing -- the parameterized job reads
-// its own credential from the secret store and self-registers. The token is
-// built and consumed here so it never returns to the workflow. Because each call
-// creates a new runner, this activity must not be retried (the workflow runs it
-// under NoRetry).
+// backend returns the runner backend named, an empty name being nomad. One the
+// worker has no client for is non-retryable: it is config, not a blip.
+func (a *Activities) backend(name string) (runnerBackend, error) {
+	name = cmp.Or(strings.ToLower(name), BackendNomad)
+
+	b, ok := a.backends[name]
+	if !ok {
+		return runnerBackend{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("runner backend %q is unavailable: nomad always is, and vagabond once VAGABOND_TOKEN_VAULT_PATH is set", name),
+			"UnavailableBackend", nil)
+	}
+
+	return b, nil
+}
+
+// DispatchRunner dispatches one ephemeral runner for spec's (repo, labels) on
+// spec's backend and returns the dispatched runner's ID. It always carries
+// repo_url + labels meta so CountActiveRunners can bucket the runner it
+// creates. In app-mode (spec.MintToken) it also mints a fresh registration
+// token and passes it as runner_token; in vault-mode it mints nothing -- the
+// parameterized job reads its own credential from the secret store and
+// self-registers. The token is built and consumed here so it never returns to
+// the workflow. Because each call creates a new runner, this activity must not
+// be retried (the workflow runs it under NoRetry).
 func (a *Activities) DispatchRunner(ctx context.Context, spec DispatchSpec) (string, error) {
 	logger := activity.GetLogger(ctx)
 
@@ -384,6 +449,12 @@ func (a *Activities) DispatchRunner(ctx context.Context, spec DispatchSpec) (str
 	if !ok {
 		return "", temporal.NewNonRetryableApplicationError(
 			fmt.Sprintf("invalid repo %q, want owner/repo", spec.Repo), "InvalidRepo", nil)
+	}
+
+	// Resolved before minting, so a backend this worker lacks spends no token
+	backend, err := a.backend(spec.Backend)
+	if err != nil {
+		return "", err
 	}
 
 	// A runner registers against the forge that queued the job, so forgejo-mode
@@ -423,56 +494,64 @@ func (a *Activities) DispatchRunner(ctx context.Context, spec DispatchSpec) (str
 		meta["runner_image"] = spec.Image
 	}
 
-	jobID := spec.Job
-	if jobID == "" {
-		jobID = a.cfg.RunnerJobID
-	}
+	jobID := cmp.Or(spec.Job, backend.defaultJob)
 
-	dispCtx, span := shared.StartPeerSpan(ctx, "nomad", "nomad.dispatch_job",
+	dispCtx, span := shared.StartPeerSpan(ctx, backend.name, backend.name+".dispatch_job",
 		attribute.String(attrGitHubRepo, spec.Repo))
 	defer span.End()
 
-	id, err := a.cfg.Nomad.DispatchJob(dispCtx, jobID, meta)
+	id, err := backend.runners.DispatchJob(dispCtx, jobID, meta)
 	if err != nil {
 		return "", fmt.Errorf("dispatch runner for %s: %w", spec.Repo, err)
 	}
-	logger.Info("Dispatched ephemeral runner",
-		"repo", spec.Repo, "job", jobID, "dispatched", id, "labels", spec.Labels, "minted", spec.MintToken)
+	logger.Info("Dispatched ephemeral runner", "repo", spec.Repo, "backend", backend.name,
+		"job", jobID, "dispatched", id, "labels", spec.Labels, "minted", spec.MintToken)
 	return id, nil
 }
 
 // CountActiveRunners returns the number of active (pending or running) ephemeral
-// runners bucketed by (repo, labels), keyed with RunnerBucketKey, across the
-// default runner job and every extra dispatched job named by a repo profile.
-// The poller subtracts these from the queued-job count per bucket and dispatches
-// only the shortfall: a runner isn't bound to a specific job_id, so reconciling
-// by depth -- not one runner per job -- is what lets a job stranded by a diverted
-// or failed runner get a fresh one on the next tick. Counting must span every
-// dispatch job, or a bucket served by a non-default job would always read active
-// = 0 and over-provision each tick.
-func (a *Activities) CountActiveRunners(ctx context.Context, extraJobIDs []string) (map[string]int, error) {
-	ctx, span := shared.StartPeerSpan(ctx, "nomad", "nomad.active_runners")
-	defer span.End()
-
-	jobs := []string{a.cfg.RunnerJobID}
-	seen := map[string]bool{a.cfg.RunnerJobID: true}
-	for _, j := range extraJobIDs {
-		if j != "" && !seen[j] {
-			seen[j] = true
-			jobs = append(jobs, j)
-		}
-	}
+// runners bucketed by (repo, labels), keyed with RunnerBucketKey, across every
+// pool the configured repos and profiles dispatch to. The poller subtracts these
+// from the queued-job count per bucket and dispatches only the shortfall: a
+// runner isn't bound to a specific job_id, so reconciling by depth -- not one
+// runner per job -- is what lets a job stranded by a diverted or failed runner
+// get a fresh one on the next tick. Counting must span every pool, or a bucket
+// served by another job would always read active = 0 and over-provision each
+// tick. A pool on a backend this worker lacks is skipped, so a repo set to it
+// fails its own dispatches rather than every repo's tick.
+func (a *Activities) CountActiveRunners(ctx context.Context, pools []RunnerPool) (map[string]int, error) {
+	logger := activity.GetLogger(ctx)
 
 	counts := make(map[string]int)
-	for _, jobID := range jobs {
-		slots, err := a.cfg.Nomad.ActiveRunnerSlots(ctx, jobID)
+	seen := make(map[RunnerPool]bool)
+
+	for _, p := range pools {
+		backend, err := a.backend(p.Backend)
 		if err != nil {
-			return nil, fmt.Errorf("list active runners for %s: %w", jobID, err)
+			logger.Warn("Skipping runner pool on an unavailable backend", "backend", p.Backend, "job", p.Job)
+			continue
 		}
+
+		// Pools naming the default job, or one job twice, are counted once
+		pool := RunnerPool{Backend: backend.name, Job: cmp.Or(p.Job, backend.defaultJob)}
+		if seen[pool] {
+			continue
+		}
+		seen[pool] = true
+
+		sctx, span := shared.StartPeerSpan(ctx, backend.name, backend.name+".active_runners",
+			attribute.String(backend.name+".job", pool.Job))
+		slots, err := backend.runners.ActiveRunnerSlots(sctx, pool.Job)
+		span.End()
+		if err != nil {
+			return nil, fmt.Errorf("list active runners for %s on %s: %w", pool.Job, backend.name, err)
+		}
+
 		for _, s := range slots {
 			counts[RunnerBucketKey(repoFromURL(s.RepoURL), splitLabels(s.Labels))]++
 		}
 	}
+
 	return counts, nil
 }
 
@@ -505,16 +584,22 @@ func splitLabels(s string) []string {
 // cancelled/timed-out context ends the wait, so a blip never triggers an early
 // reap of a still-running runner. The caller's ScheduleToCloseTimeout is the
 // backstop ceiling across every attempt: a wedged runner times the wait out and
-// the caller reaps anyway.
-func (a *Activities) WaitRunnerDone(ctx context.Context, dispatchedID string) error {
+// the caller reaps anyway. backendName is the backend the runner was
+// dispatched on, empty for nomad.
+func (a *Activities) WaitRunnerDone(ctx context.Context, dispatchedID, backendName string) error {
 	logger := activity.GetLogger(ctx)
 
-	ctx, span := shared.StartPeerSpan(ctx, "nomad", "nomad.wait_runner",
-		attribute.String("nomad.job", dispatchedID))
+	backend, err := a.backend(backendName)
+	if err != nil {
+		return err
+	}
+
+	ctx, span := shared.StartPeerSpan(ctx, backend.name, backend.name+".wait_runner",
+		attribute.String(backend.name+".job", dispatchedID))
 	defer span.End()
 
 	for {
-		done, err := a.cfg.Nomad.RunnerTerminal(ctx, dispatchedID)
+		done, err := backend.runners.RunnerTerminal(ctx, dispatchedID)
 		switch {
 		case err != nil:
 			logger.Warn("Runner wait poll failed; retrying", "job", dispatchedID, "error", err)
@@ -531,17 +616,23 @@ func (a *Activities) WaitRunnerDone(ctx context.Context, dispatchedID string) er
 	}
 }
 
-// ReapRunner stops the dispatched runner job. A job that is already gone (picked
-// up its work and self-deregistered, or already reaped) is treated as success.
-func (a *Activities) ReapRunner(ctx context.Context, dispatchedID string) error {
+// ReapRunner stops the dispatched runner on the backend named, empty for nomad.
+// A runner that is already gone (picked up its work and self-deregistered, or
+// already reaped) is treated as success.
+func (a *Activities) ReapRunner(ctx context.Context, dispatchedID, backendName string) error {
 	logger := activity.GetLogger(ctx)
 
-	ctx, span := shared.StartPeerSpan(ctx, "nomad", "nomad.stop_job",
-		attribute.String("nomad.job", dispatchedID))
+	backend, err := a.backend(backendName)
+	if err != nil {
+		return err
+	}
+
+	ctx, span := shared.StartPeerSpan(ctx, backend.name, backend.name+".stop_job",
+		attribute.String(backend.name+".job", dispatchedID))
 	defer span.End()
 
-	if err := a.cfg.Nomad.StopJob(ctx, dispatchedID); err != nil {
-		if nomad.IsJobNotFound(err) {
+	if err := backend.runners.StopJob(ctx, dispatchedID); err != nil {
+		if nomad.IsJobNotFound(err) || vagabond.IsNotFound(err) {
 			logger.Info("Runner already gone, nothing to reap", "job", dispatchedID)
 			return nil
 		}
