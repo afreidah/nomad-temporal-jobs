@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -564,9 +565,14 @@ func RunnerBucketKey(repo string, labels []string) string {
 	return repo + "|" + strings.Join(ls, ",")
 }
 
-// repoFromURL turns a runner's repo_url dispatch meta back into owner/repo.
-func repoFromURL(url string) string {
-	return strings.TrimPrefix(url, "https://github.com/")
+// repoFromURL turns a runner's repo_url dispatch meta back into owner/repo: the
+// URL's path, whichever forge's host it names.
+func repoFromURL(repoURL string) string {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return repoURL
+	}
+	return strings.Trim(u.Path, "/")
 }
 
 // splitLabels parses a comma-joined dispatch labels meta into a slice ("" => nil).
@@ -578,7 +584,7 @@ func splitLabels(s string) []string {
 }
 
 // WaitRunnerDone blocks until the dispatched runner job reaches a terminal state
-// (all allocations finished, or the job is gone), heartbeating while it polls,
+// (dead, or gone), heartbeating while it polls,
 // so the caller can reap promptly instead of waiting out the whole backstop.
 // Transient poll errors are logged and retried -- only a terminal runner or a
 // cancelled/timed-out context ends the wait, so a blip never triggers an early
