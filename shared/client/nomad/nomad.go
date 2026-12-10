@@ -430,72 +430,47 @@ type RunnerSlot struct {
 	Labels  string
 }
 
-// ActiveRunnerSlots returns the dispatch identity of every active (pending or
-// running) dispatched child of parentJobID. It lists allocations, keeps those
-// whose job is a dispatched child still occupying a slot, and reads each child
-// job's repo_url + labels meta. A child whose job info can't be fetched (already
-// garbage-collected) is skipped -- it no longer occupies a slot. Ephemeral
-// runners aren't bound to a specific job, so the caller reconciles by counting
-// these against queued jobs rather than tracking a runner per job_id.
+// jobStatusDead is the status Nomad gives a job with nothing left to run.
+const jobStatusDead = "dead"
+
+// ActiveRunnerSlots returns the dispatch identity of every dispatched child of
+// parentJobID that is not stopped or dead, read from one job list with meta. It
+// counts jobs, not allocations, so a dispatch Nomad has not placed yet, which
+// has no allocation, still holds its slot. Ephemeral runners aren't bound to a
+// specific job_id, so the caller counts these against queued jobs.
 func (n *Nomad) ActiveRunnerSlots(ctx context.Context, parentJobID string) ([]RunnerSlot, error) {
-	allocs, _, err := n.client.Allocations().List((&api.QueryOptions{}).WithContext(ctx))
+	jobs, _, err := n.client.Jobs().ListOptions(
+		&api.JobListOptions{Fields: &api.JobListFields{Meta: true}},
+		(&api.QueryOptions{Prefix: parentJobID + "/dispatch-"}).WithContext(ctx),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("list allocations: %w", err)
+		return nil, fmt.Errorf("list dispatched jobs: %w", err)
 	}
-	prefix := parentJobID + "/dispatch-"
-	active := make(map[string]struct{})
-	for _, al := range allocs {
-		if !strings.HasPrefix(al.JobID, prefix) {
+
+	var slots []RunnerSlot
+	for _, j := range jobs {
+		if j.Stop || j.Status == jobStatusDead {
 			continue
 		}
-		if al.ClientStatus == api.AllocClientStatusPending || al.ClientStatus == api.AllocClientStatusRunning {
-			active[al.JobID] = struct{}{}
-		}
-	}
-	slots := make([]RunnerSlot, 0, len(active))
-	for jobID := range active {
-		job, _, err := n.client.Jobs().Info(jobID, (&api.QueryOptions{}).WithContext(ctx))
-		if err != nil {
-			continue
-		}
-		slots = append(slots, RunnerSlot{
-			RepoURL: metaString(job.Meta, "repo_url"),
-			Labels:  metaString(job.Meta, "labels"),
-		})
+		slots = append(slots, RunnerSlot{RepoURL: j.Meta["repo_url"], Labels: j.Meta["labels"]})
 	}
 	return slots, nil
 }
 
-// metaString reads key from a possibly-nil job meta map.
-func metaString(m map[string]string, key string) string {
-	if m == nil {
-		return ""
-	}
-	return m[key]
-}
-
-// RunnerTerminal reports whether a dispatched runner job has finished: every
-// allocation is in a terminal client status, or the job is already gone. A job
-// with no allocations yet (dispatched but not scheduled) is not terminal, so a
-// caller polling this waits for the runner to actually run before reaping --
-// never reaping one still pending or mid-job.
+// RunnerTerminal reports whether a dispatched runner job has finished: it is
+// dead, or already gone. One pending placement or running is not, so a caller
+// polling this never reaps a runner still placing or mid-job. It reads the job,
+// not its allocations, which Nomad lists as empty for a purged job and an
+// unplaced one alike.
 func (n *Nomad) RunnerTerminal(ctx context.Context, jobID string) (bool, error) {
-	allocs, _, err := n.client.Jobs().Allocations(jobID, false, (&api.QueryOptions{}).WithContext(ctx))
-	if err != nil {
-		if IsJobNotFound(err) {
-			return true, nil
-		}
+	job, _, err := n.client.Jobs().Info(jobID, (&api.QueryOptions{}).WithContext(ctx))
+	switch {
+	case IsJobNotFound(err):
+		return true, nil
+	case err != nil:
 		return false, err
 	}
-	if len(allocs) == 0 {
-		return false, nil
-	}
-	for _, al := range allocs {
-		if al.ClientStatus == api.AllocClientStatusPending || al.ClientStatus == api.AllocClientStatusRunning {
-			return false, nil
-		}
-	}
-	return true, nil
+	return job.Status != nil && *job.Status == jobStatusDead, nil
 }
 
 // IsJobNotFound reports whether err indicates a Nomad job does not exist (the

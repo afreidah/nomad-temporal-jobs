@@ -451,6 +451,7 @@ func TestCountActiveRunners(t *testing.T) {
 		{RepoURL: "https://github.com/octo/a", Labels: "self-hosted,amd64"},
 		{RepoURL: "https://github.com/octo/b", Labels: "self-hosted"},
 		{RepoURL: "https://github.com/octo/c", Labels: ""}, // no-label runner -> "octo/c|" bucket
+		{RepoURL: "http://forgejo.service.consul:30028/alex/munchbox", Labels: "build"},
 	}}
 	a := newActs(fakeKV{}, nil, nm)
 	env := actEnv()
@@ -475,6 +476,25 @@ func TestCountActiveRunners(t *testing.T) {
 	}
 	if counts["octo/c|"] != 1 {
 		t.Errorf("octo/c no-label bucket = %d, want 1", counts["octo/c|"])
+	}
+	if counts["alex/munchbox|build"] != 1 {
+		t.Errorf("Forgejo bucket = %d, want 1 (host stripped like GitHub's)", counts["alex/munchbox|build"])
+	}
+}
+
+// TestRepoFromURL checks that a runner's repo_url reads back as owner/repo on
+// either forge, and that an unparseable one comes back unchanged.
+func TestRepoFromURL(t *testing.T) {
+	cases := map[string]string{
+		"https://github.com/octo/a":                         "octo/a",
+		"http://forgejo.service.consul:30028/alex/munchbox": "alex/munchbox",
+		"https://forgejo.example.com/alex/munchbox/":        "alex/munchbox",
+		"%zz": "%zz",
+	}
+	for in, want := range cases {
+		if got := repoFromURL(in); got != want {
+			t.Errorf("repoFromURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

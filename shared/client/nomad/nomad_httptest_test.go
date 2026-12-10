@@ -255,36 +255,25 @@ func TestNomad_ListError(t *testing.T) {
 	}
 }
 
-// activeRunnersStub serves an allocation list mixing dispatched runner children
-// (active and finished), an unrelated job, and children whose job info is either
-// meta-less or errors -- so ActiveRunnerSlots's filter, meta read, and skip
-// paths are all exercised.
+// activeRunnersStub serves ci-runner's dispatched children, with their meta,
+// to a job list that asks for meta under the dispatch prefix, and 404s any
+// other request: running, unplaced, dead, stopping and meta-less children.
 func activeRunnersStub() *httptest.Server {
 	h := func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		enc := json.NewEncoder(w)
-		switch {
-		case p == "/v1/allocations":
-			_ = enc.Encode([]*api.AllocationListStub{
-				{ID: "r1", JobID: "ci-runner/dispatch-100-aaa", ClientStatus: api.AllocClientStatusRunning},
-				{ID: "r2", JobID: "ci-runner/dispatch-200-bbb", ClientStatus: api.AllocClientStatusPending},
-				{ID: "r3", JobID: "ci-runner/dispatch-300-ccc", ClientStatus: api.AllocClientStatusComplete}, // finished: skipped
-				{ID: "x1", JobID: "unrelated-job", ClientStatus: api.AllocClientStatusRunning},               // wrong prefix: skipped
-				{ID: "r4", JobID: "ci-runner/dispatch-400-ddd", ClientStatus: api.AllocClientStatusRunning},  // job info 500: skipped
-				{ID: "r5", JobID: "ci-runner/dispatch-500-eee", ClientStatus: api.AllocClientStatusRunning},  // no meta: empty slot
-			})
-		case strings.Contains(p, "dispatch-100"):
-			_ = enc.Encode(&api.Job{Meta: map[string]string{"repo_url": "https://github.com/octo/a", "labels": "self-hosted"}})
-		case strings.Contains(p, "dispatch-200"):
-			_ = enc.Encode(&api.Job{Meta: map[string]string{"repo_url": "https://github.com/octo/a", "labels": "self-hosted,amd64"}})
-		case strings.Contains(p, "dispatch-400"):
-			http.Error(w, `{"error":"gone"}`, http.StatusInternalServerError) // Info fails -> skipped
-		case strings.Contains(p, "dispatch-500"):
-			_ = enc.Encode(&api.Job{}) // nil Meta -> metaString returns ""
-		default:
+		q := r.URL.Query()
+		if r.URL.Path != "/v1/jobs" || q.Get("prefix") != "ci-runner/dispatch-" || q.Get("meta") != "true" {
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+			return
 		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]*api.JobListStub{
+			{ID: "ci-runner/dispatch-100-aaa", Status: "running", Meta: map[string]string{"repo_url": "https://github.com/octo/a", "labels": "self-hosted"}},
+			{ID: "ci-runner/dispatch-200-bbb", Status: "pending", Meta: map[string]string{"repo_url": "http://forgejo.service.consul:30028/alex/munchbox", "labels": "build"}},
+			{ID: "ci-runner/dispatch-300-ccc", Status: "dead", Meta: map[string]string{"repo_url": "https://github.com/octo/a", "labels": "self-hosted"}},
+			{ID: "ci-runner/dispatch-400-ddd", Status: "running", Stop: true, Meta: map[string]string{"repo_url": "https://github.com/octo/a", "labels": "self-hosted"}},
+			{ID: "ci-runner/dispatch-500-eee", Status: "running"},
+		})
 	}
 	return httptest.NewServer(http.HandlerFunc(h))
 }
@@ -297,15 +286,15 @@ func TestNomad_ActiveRunnerSlots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ActiveRunnerSlots: %v", err)
 	}
-	// Only the active children with fetchable job info: r1, r2, and r5 (meta-less
-	// -> empty slot). r3 (complete), x1 (wrong prefix) and r4 (info 500) drop out.
+	// The running child, the unplaced one, and the meta-less one as an empty
+	// slot; the dead and the stopping children drop out.
 	got := make(map[RunnerSlot]bool)
 	for _, s := range slots {
 		got[s] = true
 	}
 	want := []RunnerSlot{
 		{RepoURL: "https://github.com/octo/a", Labels: "self-hosted"},
-		{RepoURL: "https://github.com/octo/a", Labels: "self-hosted,amd64"},
+		{RepoURL: "http://forgejo.service.consul:30028/alex/munchbox", Labels: "build"},
 		{RepoURL: "", Labels: ""},
 	}
 	if len(slots) != len(want) {
@@ -319,10 +308,10 @@ func TestNomad_ActiveRunnerSlots(t *testing.T) {
 }
 
 func TestNomad_ActiveRunnerSlots_ListError(t *testing.T) {
-	ts := nomadStub("/v1/allocations")
+	ts := nomadStub("/v1/jobs")
 	defer ts.Close()
 	if _, err := testNomad(t, ts).ActiveRunnerSlots(context.Background(), "ci-runner"); err == nil {
-		t.Fatal("expected an error when the allocation list call fails")
+		t.Fatal("expected an error when the job list call fails")
 	}
 }
 
@@ -331,19 +320,17 @@ func TestNomad_RunnerTerminal(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(w)
 		p := r.URL.Path
-		switch {
-		case strings.Contains(p, "running-job/allocations"):
-			_ = enc.Encode([]*api.AllocationListStub{{ID: "a", ClientStatus: api.AllocClientStatusRunning}})
-		case strings.Contains(p, "done-job/allocations"):
-			_ = enc.Encode([]*api.AllocationListStub{{ID: "a", ClientStatus: api.AllocClientStatusComplete}})
-		case strings.Contains(p, "empty-job/allocations"):
-			_ = enc.Encode([]*api.AllocationListStub{})
-		case strings.Contains(p, "gone-job/allocations"):
-			http.Error(w, `{"error":"job not found"}`, http.StatusNotFound)
-		case strings.Contains(p, "boom-job/allocations"):
+		switch p {
+		case "/v1/job/running-job":
+			_ = enc.Encode(&api.Job{Status: new("running")})
+		case "/v1/job/pending-job":
+			_ = enc.Encode(&api.Job{Status: new("pending")})
+		case "/v1/job/dead-job":
+			_ = enc.Encode(&api.Job{Status: new("dead")})
+		case "/v1/job/boom-job":
 			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
 		default:
-			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+			http.Error(w, `{"error":"job not found"}`, http.StatusNotFound)
 		}
 	}
 	ts := httptest.NewServer(http.HandlerFunc(h))
@@ -356,10 +343,10 @@ func TestNomad_RunnerTerminal(t *testing.T) {
 		wantDone bool
 		wantErr  bool
 	}{
-		{"running-job", false, false}, // an alloc still running
-		{"done-job", true, false},     // all allocs terminal
-		{"empty-job", false, false},   // dispatched, not scheduled yet
-		{"gone-job", true, false},     // job not found -> already gone
+		{"running-job", false, false}, // still at work
+		{"pending-job", false, false}, // dispatched, not placed yet
+		{"dead-job", true, false},     // finished or stopped
+		{"gone-job", true, false},     // purged
 		{"boom-job", false, true},     // API error surfaces
 	}
 	for _, c := range cases {
