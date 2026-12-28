@@ -234,6 +234,33 @@ func TestParseTrivyOutput_DedupAndCount(t *testing.T) {
 	}
 }
 
+func TestParseTrivyOutput_DedupPerPackageVersion(t *testing.T) {
+	raw := `{"Results":[
+		{"Vulnerabilities":[
+			{"VulnerabilityID":"CVE-1","Severity":"HIGH","PkgName":"foo","InstalledVersion":"1"},
+			{"VulnerabilityID":"CVE-1","Severity":"HIGH","PkgName":"bar","InstalledVersion":"1"}
+		]},
+		{"Vulnerabilities":[
+			{"VulnerabilityID":"CVE-1","Severity":"HIGH","PkgName":"foo","InstalledVersion":"1"},
+			{"VulnerabilityID":"CVE-1","Severity":"HIGH","PkgName":"foo","InstalledVersion":"2"},
+			{"VulnerabilityID":"CVE-2","Severity":"LOW","PkgName":"foo","InstalledVersion":"1"}
+		]}
+	]}`
+	vulns, counts, err := parseTrivyOutput([]byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(vulns) != 4 {
+		t.Fatalf("got %d vulnerabilities, want 4 distinct package/version findings", len(vulns))
+	}
+	if counts != (SeverityCounts{High: 3, Low: 1}) {
+		t.Errorf("counts = %+v, want High:3 Low:1", counts)
+	}
+	if vulns[1].PkgName != "bar" || vulns[2].InstalledVersion != "2" {
+		t.Errorf("distinct findings not preserved: %+v", vulns)
+	}
+}
+
 func TestParseTrivyOutput_InvalidJSON(t *testing.T) {
 	if _, _, err := parseTrivyOutput([]byte("not json")); err == nil {
 		t.Error("expected an error for invalid JSON")

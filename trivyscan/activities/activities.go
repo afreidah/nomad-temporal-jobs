@@ -388,7 +388,7 @@ type trivyReport struct {
 // with a trailing ellipsis to this exact length.
 const maxDescriptionLen = 1000
 
-// parseTrivyOutput unmarshals trivy JSON, deduplicates vulnerabilities by ID,
+// parseTrivyOutput unmarshals trivy JSON, deduplicates vulnerabilities by ID, package, and installed version,
 // truncates long descriptions, and tallies severities.
 func parseTrivyOutput(stdout []byte) ([]Vulnerability, SeverityCounts, error) {
 	var report trivyReport
@@ -400,13 +400,17 @@ func parseTrivyOutput(stdout []byte) ([]Vulnerability, SeverityCounts, error) {
 		vulns  []Vulnerability
 		counts SeverityCounts
 	)
-	seen := make(map[string]struct{})
+	type findingKey struct {
+		id, pkg, version string
+	}
+	seen := make(map[findingKey]struct{})
 	for _, res := range report.Results {
 		for _, v := range res.Vulnerabilities {
-			if _, ok := seen[v.VulnerabilityID]; ok {
+			key := findingKey{v.VulnerabilityID, v.PkgName, v.InstalledVersion}
+			if _, ok := seen[key]; ok {
 				continue
 			}
-			seen[v.VulnerabilityID] = struct{}{}
+			seen[key] = struct{}{}
 
 			desc := v.Description
 			if len(desc) > maxDescriptionLen {
