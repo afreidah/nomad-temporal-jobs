@@ -56,15 +56,19 @@ func TestSweep(t *testing.T) {
 
 func TestRootfsOrphans(t *testing.T) {
 	entries := []os.FileInfo{
-		stubFileInfo{name: "live", isDir: true},   // referenced by a mount -> kept
-		stubFileInfo{name: "orphan", isDir: true}, // no mount -> swept
+		stubFileInfo{name: "live", isDir: true},   // has a container -> kept
+		stubFileInfo{name: "orphan", isDir: true}, // no container -> swept
 		stubFileInfo{name: "afile", isDir: false}, // not a dir -> ignored
 	}
-	// A mount table where only the "live" entry appears (as an overlay lowerdir).
-	mountInfo := "42 41 0:44 / /run/x rw shared:1 - overlay overlay rw,lowerdir=" +
-		rootfsOverlayDir + "/live/fs,upperdir=/x,workdir=/y\n"
 
-	got := rootfsOrphans(entries, mountInfo)
+	// Docker's container directories: "live", plus one never started, so it
+	// has no root entry.
+	containers := []os.FileInfo{
+		stubFileInfo{name: "live", isDir: true},
+		stubFileInfo{name: "unstarted", isDir: true},
+	}
+
+	got := rootfsOrphans(entries, containers)
 	if len(got) != 1 || got[0] != "orphan" {
 		t.Fatalf("rootfsOrphans = %v, want [orphan]", got)
 	}

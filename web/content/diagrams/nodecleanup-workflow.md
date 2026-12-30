@@ -224,12 +224,12 @@ Per-node cleanup orchestration: discover nodes via the Nomad API, read each node
     ROOTFS: {
       title: 'Rootfs Sweep?',
       badge: 'decision', badgeText: 'optional',
-      body: '<p>If <code>RootfsPrune=true</code>, sweeps orphaned entries under <code>/var/lib/docker/rootfs/overlayfs</code> &mdash; stale container root filesystems left behind by a storage-layout change (e.g. a move to the containerd image store) that <code>docker system prune</code> never reaches. A no-op on nodes without that directory. Disabled by default.</p>'
+      body: '<p>If <code>RootfsPrune=true</code>, sweeps orphaned entries under <code>/var/lib/docker/rootfs/overlayfs</code> &mdash; container root filesystems whose container no longer exists, which <code>docker system prune</code> never reaches. With the containerd image store the same directory holds every live container\'s mounted root. A no-op on nodes without that directory. Disabled by default.</p>'
     },
     ROOTFSPRUNE: {
       title: 'Rootfs Sweep (SFTP)',
       badge: 'activity', badgeText: 'optional activity',
-      body: '<p>Removes orphaned <code>/var/lib/docker/rootfs/overlayfs</code> entries over <b>SFTP</b> only &mdash; no remote shell.</p><p><b>Mount-table guarded:</b> reads the host mount table (<code>/proc/self/mountinfo</code>) over SFTP and removes only entries whose path appears nowhere in it, so anything currently mounted (a live container\'s rootfs) is kept. Reclaimed bytes are reported in <code>RootfsSpaceFreed</code>.</p>'
+      body: '<p>Removes orphaned <code>/var/lib/docker/rootfs/overlayfs</code> entries over <b>SFTP</b> only &mdash; no remote shell.</p><p><b>Container guarded:</b> lists docker\'s container directories (<code>/var/lib/docker/containers</code>) over SFTP and removes only entries with no container of the same ID, so a running or stopped container\'s rootfs is kept. Reclaimed bytes are reported in <code>RootfsSpaceFreed</code>.</p>'
     },
     BUILDX: {
       title: 'Buildx Volumes?',
