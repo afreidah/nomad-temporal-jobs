@@ -59,9 +59,8 @@ type RemoteHost interface {
 	// without deleting.
 	ContainerdPrune(ctx context.Context, dryRun bool) (ContainerdPruneResult, error)
 	// RootfsPrune removes orphaned entries under /var/lib/docker/rootfs/overlayfs
-	// -- stale container root filesystems left by a storage-layout change that no
-	// live mount references. A no-op when the directory is absent. dryRun reports
-	// candidates without deleting.
+	// -- container root filesystems whose container no longer exists. A no-op
+	// when the directory is absent. dryRun reports candidates without deleting.
 	RootfsPrune(ctx context.Context, dryRun bool) (ReclaimResult, error)
 	// BuildxVolumePrune removes dangling buildx builder-state volumes
 	// (buildx_buildkit_*_state referenced by no container) through the Docker

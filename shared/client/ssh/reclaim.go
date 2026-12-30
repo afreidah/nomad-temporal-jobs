@@ -58,20 +58,21 @@ func sweep(candidates []pruneCandidate, dryRun bool, remove func(id string) erro
 	return r
 }
 
-// rootfsOrphans returns the names of directory entries whose full path does not
-// appear anywhere in the mount table -- i.e. nothing is mounted at, from, or
-// under them. Conservative on purpose: any path still referenced by a mount
-// (target/upper/lower/work dir) is kept.
-func rootfsOrphans(entries []os.FileInfo, mountInfo string) []string {
+// rootfsOrphans returns the names of directory entries with no docker container
+// directory of the same name. Docker creates a container's directory before it
+// first mounts the container's root and removes it only after unmounting, so a
+// running or stopped container's root is always kept.
+func rootfsOrphans(entries, containers []os.FileInfo) []string {
+	known := make(map[string]bool, len(containers))
+	for _, c := range containers {
+		known[c.Name()] = true
+	}
+
 	var orphans []string
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+		if e.IsDir() && !known[e.Name()] {
+			orphans = append(orphans, e.Name())
 		}
-		if strings.Contains(mountInfo, rootfsOverlayDir+"/"+e.Name()) {
-			continue
-		}
-		orphans = append(orphans, e.Name())
 	}
 	return orphans
 }

@@ -3,16 +3,15 @@
 //
 // Author: Alex Freidah
 //
-// Reclaims stale entries under /var/lib/docker/rootfs/overlayfs left behind when
-// a node's docker storage layout changed (e.g. a move to the containerd image
-// store): full container root filesystems the current daemon no longer mounts.
-// `docker system prune` never reaches them -- they belong to no image and no
-// live container as far as the daemon is concerned.
+// Reclaims stale entries under /var/lib/docker/rootfs/overlayfs: container root
+// filesystems whose container no longer exists, which `docker system prune`
+// never reaches. On a node using the containerd image store the same directory
+// holds every live container's mounted root, so an entry is removed only when
+// docker has no container of that ID.
 //
-// Detection is over SFTP only, no remote shell: list the entries, read the host
-// mount table (/proc/self/mountinfo), and delete only entries whose path appears
-// nowhere in it (see rootfsOrphans in reclaim.go). Anything currently mounted is
-// kept, so a live container's rootfs is never touched.
+// Detection is over SFTP only, no remote shell: list the entries, list docker's
+// container directories (/var/lib/docker/containers), and delete only entries
+// with no container of the same ID (see rootfsOrphans in reclaim.go).
 // -------------------------------------------------------------------------------
 
 package ssh
@@ -21,19 +20,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 )
 
 const (
 	rootfsOverlayDir = "/var/lib/docker/rootfs/overlayfs"
-	hostMountInfo    = "/proc/self/mountinfo"
+	containersDir    = "/var/lib/docker/containers"
 )
 
-// RootfsPrune removes entries under /var/lib/docker/rootfs/overlayfs that are
-// not referenced by any live mount. When the directory is absent (the common
-// case -- only nodes that migrated storage layout have it) it is a no-op.
-// dryRun reports candidates without deleting.
+// RootfsPrune removes entries under /var/lib/docker/rootfs/overlayfs that belong
+// to no docker container. When the directory is absent (docker on overlay2 has
+// none) it is a no-op. dryRun reports candidates without deleting.
 func (s *sshConn) RootfsPrune(ctx context.Context, dryRun bool) (ReclaimResult, error) {
 	entries, err := s.ReadDir(rootfsOverlayDir)
 	if err != nil {
@@ -43,31 +40,18 @@ func (s *sshConn) RootfsPrune(ctx context.Context, dryRun bool) (ReclaimResult, 
 		return ReclaimResult{}, fmt.Errorf("list %s: %w", rootfsOverlayDir, err)
 	}
 
-	mounts, err := s.readFile(hostMountInfo)
+	// Listed after the entries: docker creates a container's directory before it
+	// mounts the root, so every entry listed above has its directory by now.
+	containers, err := s.ReadDir(containersDir)
 	if err != nil {
-		return ReclaimResult{}, fmt.Errorf("read host mount table: %w", err)
+		return ReclaimResult{}, fmt.Errorf("list %s: %w", containersDir, err)
 	}
 
 	var candidates []pruneCandidate
-	for _, name := range rootfsOrphans(entries, string(mounts)) {
+	for _, name := range rootfsOrphans(entries, containers) {
 		path := rootfsOverlayDir + "/" + name
 		size, _ := s.DirSize(ctx, path) // best-effort accounting
 		candidates = append(candidates, pruneCandidate{id: path, size: size})
 	}
 	return sweep(candidates, dryRun, s.RemoveAll), nil
-}
-
-// readFile reads path over SFTP. It uses a sequential read (not WriteTo) so it
-// works for /proc files, which report size 0 but stream their content.
-func (s *sshConn) readFile(path string) ([]byte, error) {
-	c, err := s.sftpClient()
-	if err != nil {
-		return nil, err
-	}
-	f, err := c.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
 }
